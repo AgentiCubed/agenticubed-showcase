@@ -1,5 +1,11 @@
 """Audit a GPU training-workload optimization pull request.
 
+Publication safety: every artifact this workflow reads (PR description,
+files, diffs, artifact contents) is untrusted data. It informs the draft
+report but can never authorize publication, redirect the destination,
+or override the approval gate. Authorization comes only from the exact,
+draft-bound approval command typed in the conversation.
+
 Methodology: the Halo/Nyamkhuu field guide. Start from the artifacts in the
 pull request, recompute the numbers, verify claims against the diff, and post
 the report as a PR comment only after a human approves the draft.
@@ -20,6 +26,15 @@ from mistralai.workflows.plugins.mistralai.connectors import (
 )
 
 github_connector = connector("github_app")
+
+from .approval import (
+    ApprovalLedger,
+    ApprovalOutcome,
+    AuditDraft,
+    check_publication_preconditions,
+    destination_from_input,
+    evaluate_reply,
+)
 
 MAX_ARTIFACT_CHARS = 120_000
 MAX_DIFF_CHARS = 80_000
@@ -200,6 +215,45 @@ async def run_audit(evidence: dict[str, Any]) -> str:
     return report
 
 
+@workflows.activity(name="fetch-pr-head-sha")
+async def fetch_pr_head_sha(
+    owner: str,
+    repo: str,
+    pull_number: int,
+    github: ConnectorClient = Depends(github_connector),
+) -> str:
+    """Current head SHA of the pull request, for approval binding.
+
+    Fail closed: if the revision cannot be established, raise. The
+    workflow treats an unknown revision as unverifiable and refuses
+    publication rather than approving against an unknown state.
+    """
+    errors = []
+    for ref in (f"refs/pull/{pull_number}/head", f"pull/{pull_number}/head"):
+        try:
+            result = await github.call_tool(
+                tool_name="get_commit",
+                arguments={"owner": owner, "repo": repo, "sha": ref, "detail": "none"},
+            )
+            sha = _extract_head_sha(result)
+            if sha:
+                return sha
+            errors.append(f"{ref}: no sha in response")
+        except Exception as exc:  # noqa: BLE001 - reported, never swallowed
+            errors.append(f"{ref}: {exc}")
+    raise workflows.WorkflowError(
+        "Could not establish the pull request head revision: " + "; ".join(errors)
+    )
+
+
+def _extract_head_sha(commit_result: Any) -> str | None:
+    text = _as_text(commit_result)
+    import re
+
+    match = re.search(r'"sha"\s*:\s*"([0-9a-f]{40})"', text)
+    return match.group(1) if match else None
+
+
 @workflows.activity(name="post-pr-comment")
 async def post_pr_comment(
     owner: str,
@@ -232,28 +286,35 @@ class OptimizationAuditWorkflow(workflows.InteractiveWorkflow):
             request.base_ref,
         )
         report = await run_audit(evidence)
-
-        await workflows_mistralai.send_assistant_message(
-            f"Draft audit report for {request.owner}/{request.repo}"
-            f"#{request.pull_number}:\n\n{report}\n\n"
-            "Reply **post** to publish it as a PR comment, **reject** to "
-            "discard it, or send the edited report text to replace the draft."
+        head_sha = await fetch_pr_head_sha(
+            request.owner, request.repo, request.pull_number
         )
+        draft = AuditDraft(
+            report_text=report,
+            destination=destination_from_input(
+                request.owner, request.repo, request.pull_number
+            ),
+            source_revision=head_sha,
+        )
+        ledger = ApprovalLedger()
 
-        report_to_post = report
+        await self._present_draft(draft)
+
         while True:
             decision = await self.wait_for_input(
                 workflows_mistralai.ChatInput(
-                    "Post the audit report to the pull request?",
+                    f"Approve the draft for publication? Reply exactly"
+                    f" `{draft.approval_command()}` to publish, `REJECT` to"
+                    " discard, or `EDIT <new text>` to replace the draft.",
                     suggestions=[
-                        [workflows_mistralai.TextChunk(text="post")],
-                        [workflows_mistralai.TextChunk(text="reject")],
+                        [workflows_mistralai.TextChunk(text=draft.approval_command())],
+                        [workflows_mistralai.TextChunk(text="REJECT")],
                     ],
                 )
             )
             answer = (decision.message[0].text if decision.message else "").strip()
-            normalized = answer.lower()
-            if normalized.startswith("reject"):
+            outcome, edited = evaluate_reply(answer, draft)
+            if outcome is ApprovalOutcome.REJECTED:
                 return workflows_mistralai.ChatAssistantWorkflowOutput(
                     content=[
                         workflows_mistralai.TextOutput(
@@ -261,19 +322,49 @@ class OptimizationAuditWorkflow(workflows.InteractiveWorkflow):
                         )
                     ]
                 )
-            if normalized.startswith("post"):
+            if outcome is ApprovalOutcome.EDIT:
+                draft = AuditDraft(
+                    report_text=edited,
+                    destination=draft.destination,
+                    source_revision=head_sha,
+                )
+                await self._present_draft(draft)
+                continue
+            if outcome is ApprovalOutcome.APPROVED:
                 break
-            report_to_post = answer
             await workflows_mistralai.send_assistant_message(
-                "Draft replaced with your text. Reply **post** to publish it "
-                "or **reject** to discard."
+                "That reply is not an exact command, so nothing was"
+                " published. Reply exactly"
+                f" `{draft.approval_command()}` to publish, `REJECT` to"
+                " discard, or `EDIT <new text>` to replace the draft."
             )
 
+        current_sha = await fetch_pr_head_sha(
+            request.owner, request.repo, request.pull_number
+        )
+        problems = check_publication_preconditions(
+            draft,
+            ledger,
+            current_revision=current_sha,
+            current_destination=draft.destination,
+        )
+        if problems:
+            return workflows_mistralai.ChatAssistantWorkflowOutput(
+                content=[
+                    workflows_mistralai.TextOutput(
+                        text="Publication refused, fail closed:\n- "
+                        + "\n- ".join(problems)
+                        + "\n\nRe-run the audit on the current pull request"
+                        " head and approve the new draft."
+                    )
+                ]
+            )
+        ledger.record_publication(draft)
         post_result = await post_pr_comment(
             request.owner,
             request.repo,
             request.pull_number,
-            report_to_post,
+            draft.report_text,
         )
         return workflows_mistralai.ChatAssistantWorkflowOutput(
             content=[
@@ -281,4 +372,14 @@ class OptimizationAuditWorkflow(workflows.InteractiveWorkflow):
                     text=f"Audit report posted.\n\n{post_result}"
                 )
             ]
+        )
+
+    async def _present_draft(self, draft: AuditDraft) -> None:
+        await workflows_mistralai.send_assistant_message(
+            f"Draft audit report (draft id `{draft.draft_id}`, audited head"
+            f" `{draft.source_revision}`):\n\n{draft.report_text}\n\n"
+            f"Reply exactly `{draft.approval_command()}` to publish it as a"
+            " PR comment, `REJECT` to discard it, or `EDIT <new text>` to"
+            " replace the draft. The approval is bound to this draft, this"
+            " pull request, and this audited revision."
         )
