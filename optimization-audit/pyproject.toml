@@ -1,0 +1,8 @@
+[project]
+name = "optimization-audit-worker"
+version = "0.1.0"
+description = "Audits GPU training-workload optimization pull requests using the Halo field-guide methodology"
+requires-python = ">=3.12"
+dependencies = [
+    "mistralai-workflows[mistralai]>=4.0,<5",
+]
