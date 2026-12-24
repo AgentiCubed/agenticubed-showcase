@@ -11,6 +11,7 @@ from typing import Any
 import pydantic
 import mistralai.workflows as workflows
 import mistralai.workflows.plugins.mistralai as workflows_mistralai
+from mistralai.client.models import ChatCompletionRequest, SystemMessage, UserMessage
 from mistralai.workflows import Depends
 from mistralai.workflows.plugins.mistralai.connectors import (
     ConnectorClient,
@@ -176,43 +177,24 @@ def _evidence_block(evidence: dict[str, Any]) -> str:
 def _extract_text(result: Any) -> str:
     if isinstance(result, str):
         return result
-    if isinstance(result, list):
-        texts = []
-        for item in result:
-            text = _extract_text(item)
-            if text:
-                texts.append(text)
-        return "\n".join(texts)
-    if isinstance(result, dict):
-        for key in ("content", "text", "output", "message"):
-            if key in result:
-                text = _extract_text(result[key])
-                if text:
-                    return text
-        return _as_text(result)
-    for attr in ("content", "text", "output"):
-        value = getattr(result, attr, None)
-        if value is not None:
-            text = _extract_text(value)
-            if text:
-                return text
-    return _as_text(result)
+    try:
+        return json.dumps(result, indent=2, default=str)
+    except (TypeError, ValueError):
+        return str(result)
 
 
 @workflows.activity(name="run-audit")
 async def run_audit(evidence: dict[str, Any]) -> str:
-    auditor = workflows_mistralai.Agent(
-        model="mistral-medium-2508",
-        name="optimization-auditor",
-        description="Audits optimization PRs with the Halo field-guide methodology",
-        instructions=AUDIT_INSTRUCTIONS,
+    response = await workflows_mistralai.mistralai_chat_complete(
+        ChatCompletionRequest(
+            model="mistral-small-latest",
+            messages=[
+                SystemMessage(role="system", content=AUDIT_INSTRUCTIONS),
+                UserMessage(role="user", content=_evidence_block(evidence)),
+            ],
+        )
     )
-    result = await workflows_mistralai.Runner.run(
-        agent=auditor,
-        inputs=_evidence_block(evidence),
-        session=workflows_mistralai.RemoteSession(),
-    )
-    report = _extract_text(result).strip()
+    report = (response.choices[0].message.content or "").strip()
     if not report:
         raise workflows.WorkflowError("The auditor returned an empty report")
     return report
