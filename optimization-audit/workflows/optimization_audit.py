@@ -202,7 +202,7 @@ def _extract_text(result: Any) -> str:
 @workflows.activity(name="run-audit")
 async def run_audit(evidence: dict[str, Any]) -> str:
     auditor = workflows_mistralai.Agent(
-        model="mistral-medium-2508",
+        model="mistral-small-latest",
         name="optimization-auditor",
         description="Audits optimization PRs with the Halo field-guide methodology",
         instructions=AUDIT_INSTRUCTIONS,
