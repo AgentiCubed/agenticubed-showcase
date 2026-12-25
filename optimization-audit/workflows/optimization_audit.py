@@ -11,7 +11,9 @@ pull request, recompute the numbers, verify claims against the diff, and post
 the report as a PR comment only after a human approves the draft.
 """
 
+import hashlib
 import json
+import time
 from typing import Any
 
 import pydantic
@@ -32,6 +34,7 @@ from .approval import (
     ApprovalOutcome,
     AuditDraft,
     check_publication_preconditions,
+    create_draft,
     destination_from_input,
     evaluate_reply,
 )
@@ -50,6 +53,7 @@ from .numerical import (
 MAX_ARTIFACT_CHARS = 120_000
 MAX_DIFF_CHARS = 80_000
 ARTIFACT_EXTENSIONS = (".json", ".yaml", ".yml", ".txt", ".md")
+APPROVAL_TTL_SECONDS = 24 * 3600
 
 AUDIT_INSTRUCTIONS = """\
 You audit GPU training-workload optimization pull requests using the Halo
@@ -499,12 +503,18 @@ class OptimizationAuditWorkflow(workflows.InteractiveWorkflow):
         head_sha = await fetch_pr_head_sha(
             request.owner, request.repo, request.pull_number
         )
-        draft = AuditDraft(
+        evidence_digest = hashlib.sha256(
+            json.dumps(extraction, sort_keys=True, default=str).encode("utf-8")
+        ).hexdigest()
+        draft = create_draft(
             report_text=full_report,
             destination=destination_from_input(
                 request.owner, request.repo, request.pull_number
             ),
             source_revision=head_sha,
+            evidence_digest=evidence_digest,
+            now=time.time(),
+            ttl_seconds=APPROVAL_TTL_SECONDS,
         )
         ledger = ApprovalLedger()
 
@@ -523,7 +533,9 @@ class OptimizationAuditWorkflow(workflows.InteractiveWorkflow):
                 )
             )
             answer = (decision.message[0].text if decision.message else "").strip()
-            outcome, edited = evaluate_reply(answer, draft)
+            outcome, edited, approval_record = evaluate_reply(
+                answer, draft, approver="conversation-user", now=time.time()
+            )
             if outcome is ApprovalOutcome.REJECTED:
                 return workflows_mistralai.ChatAssistantWorkflowOutput(
                     content=[
@@ -533,11 +545,15 @@ class OptimizationAuditWorkflow(workflows.InteractiveWorkflow):
                     ]
                 )
             if outcome is ApprovalOutcome.EDIT:
-                draft = AuditDraft(
+                draft = create_draft(
                     report_text=edited,
                     destination=draft.destination,
                     source_revision=head_sha,
+                    evidence_digest=evidence_digest,
+                    now=time.time(),
+                    ttl_seconds=APPROVAL_TTL_SECONDS,
                 )
+                approval_record = None
                 await self._present_draft(draft)
                 continue
             if outcome is ApprovalOutcome.APPROVED:
@@ -552,11 +568,16 @@ class OptimizationAuditWorkflow(workflows.InteractiveWorkflow):
         current_sha = await fetch_pr_head_sha(
             request.owner, request.repo, request.pull_number
         )
+        refetched_sha = await fetch_pr_head_sha(
+            request.owner, request.repo, request.pull_number
+        )
         problems = check_publication_preconditions(
             draft,
             ledger,
             current_revision=current_sha,
             current_destination=draft.destination,
+            now=time.time(),
+            refetched_revision=refetched_sha,
         )
         if problems:
             return workflows_mistralai.ChatAssistantWorkflowOutput(
@@ -569,7 +590,7 @@ class OptimizationAuditWorkflow(workflows.InteractiveWorkflow):
                     )
                 ]
             )
-        ledger.record_publication(draft)
+        ledger.record_publication(draft, approval_record)
         post_result = await post_pr_comment(
             request.owner,
             request.repo,

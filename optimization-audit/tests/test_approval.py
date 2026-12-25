@@ -11,6 +11,7 @@ from __future__ import annotations
 import pytest
 
 from workflows.approval import (
+    create_draft,
     ApprovalLedger,
     ApprovalOutcome,
     AuditDraft,
@@ -35,7 +36,7 @@ def test_draft_id_binds_to_the_exact_report_text():
 
 def test_exact_command_approves():
     draft = make_draft()
-    outcome, _ = evaluate_reply(draft.approval_command(), draft)
+    outcome, _, _ = evaluate_reply(draft.approval_command(), draft)
     assert outcome is ApprovalOutcome.APPROVED
 
 
@@ -59,7 +60,7 @@ def test_exact_command_approves():
 )
 def test_prefixes_prose_and_wrong_ids_fail_closed(reply):
     draft = make_draft()
-    outcome, _ = evaluate_reply(reply, draft)
+    outcome, _, _ = evaluate_reply(reply, draft)
     assert outcome is ApprovalOutcome.AMBIGUOUS
 
 
@@ -84,15 +85,15 @@ def test_command_case_insensitive_but_id_exact():
 
 def test_reject_cancels():
     draft = make_draft()
-    outcome, _ = evaluate_reply("REJECT", draft)
+    outcome, _, _ = evaluate_reply("REJECT", draft)
     assert outcome is ApprovalOutcome.REJECTED
-    outcome, _ = evaluate_reply("reject the draft please", draft)
+    outcome, _, _ = evaluate_reply("reject the draft please", draft)
     assert outcome is ApprovalOutcome.AMBIGUOUS  # not an exact command
 
 
 def test_edit_replaces_draft_and_clears_prior_approval():
     draft = make_draft("REPORT-A")
-    outcome, edited = evaluate_reply("EDIT REPORT-B body", draft)
+    outcome, edited, _ = evaluate_reply("EDIT REPORT-B body", draft)
     assert outcome is ApprovalOutcome.EDIT
     assert edited == "REPORT-B body"
     replacement = make_draft("REPORT-B body", rev=draft.source_revision)
@@ -160,3 +161,117 @@ def test_ledger_separates_destinations():
     ledger.record_publication(draft)
     same_text_elsewhere = make_draft(pr=2)
     assert not ledger.already_published(same_text_elsewhere)
+
+
+# --- AUDIT-02a: nonce, expiry, race, approval record ------------------------
+
+
+def make_bound_draft(**kw):
+    return create_draft(
+        report_text=kw.pop("report_text", "REPORT-A"),
+        destination=destination_from_input("org", "r", 1),
+        source_revision=kw.pop("rev", "aa111"),
+        **kw,
+    )
+
+
+def test_nonce_is_required_when_present_and_exact():
+    draft = make_bound_draft(now=1000.0, ttl_seconds=60.0)
+    assert draft.nonce
+    assert draft.expires_at == 1060.0
+    command = draft.approval_command()
+    assert command.startswith("APPROVE ")
+    # exact id + exact nonce approves
+    outcome, _, record = evaluate_reply(command, draft, now=1001.0)
+    assert outcome is ApprovalOutcome.APPROVED
+    assert record is not None
+    # missing nonce fails closed
+    assert evaluate_reply(f"APPROVE {draft.draft_id}", draft)[0] is ApprovalOutcome.AMBIGUOUS
+    # wrong nonce fails closed
+    assert (
+        evaluate_reply(f"APPROVE {draft.draft_id} deadbeefdeadbeef", draft)[0]
+        is ApprovalOutcome.AMBIGUOUS
+    )
+    # extra tokens fail closed
+    assert (
+        evaluate_reply(command + " please", draft)[0] is ApprovalOutcome.AMBIGUOUS
+    )
+
+
+def test_nonces_differ_between_drafts_so_replay_fails():
+    a = make_bound_draft()
+    b = make_bound_draft()
+    assert a.nonce != b.nonce
+    # a's approval command never approves b
+    assert evaluate_reply(a.approval_command(), b)[0] is ApprovalOutcome.AMBIGUOUS
+
+
+def test_approval_record_captures_the_full_binding():
+    draft = make_bound_draft(
+        base_revision="bb000", evidence_digest="e" * 64, now=1000.0, ttl_seconds=60.0
+    )
+    _, _, record = evaluate_reply(
+        draft.approval_command(), draft, approver="james", now=1002.0
+    )
+    assert record.draft_id == draft.draft_id
+    assert record.nonce == draft.nonce
+    assert record.destination_key == draft.destination.key()
+    assert record.source_revision == "aa111"
+    assert record.base_revision == "bb000"
+    assert record.evidence_digest == "e" * 64
+    assert record.approver == "james"
+    assert record.approved_at == 1002.0
+    ledger = ApprovalLedger()
+    ledger.record_publication(draft, record)
+    assert ledger.records == [record]
+
+
+def test_expired_approval_never_publishes():
+    draft = make_bound_draft(now=1000.0, ttl_seconds=60.0)
+    ledger = ApprovalLedger()
+    # approved within the window, but publication attempted after expiry
+    outcome, _, _ = evaluate_reply(draft.approval_command(), draft, now=1010.0)
+    assert outcome is ApprovalOutcome.APPROVED
+    problems = check_publication_preconditions(
+        draft, ledger,
+        current_revision=draft.source_revision,
+        current_destination=draft.destination,
+        now=1061.0,
+    )
+    assert any("expired" in p for p in problems)
+
+
+def test_expiry_check_fails_closed_without_a_clock():
+    draft = make_bound_draft(now=1000.0, ttl_seconds=60.0)
+    problems = check_publication_preconditions(
+        draft, ApprovalLedger(),
+        current_revision=draft.source_revision,
+        current_destination=draft.destination,
+        now=None,
+    )
+    assert any("expiry cannot be verified" in p for p in problems)
+
+
+def test_check_to_post_race_is_refused():
+    draft = make_draft()
+    problems = check_publication_preconditions(
+        draft, ApprovalLedger(),
+        current_revision="aa111",
+        current_destination=draft.destination,
+        refetched_revision="cc333",  # head moved between check and post
+    )
+    assert any("race detected" in p for p in problems)
+    # identical refetch publishes
+    assert check_publication_preconditions(
+        draft, ApprovalLedger(),
+        current_revision="aa111",
+        current_destination=draft.destination,
+        refetched_revision="aa111",
+    ) == []
+
+
+def test_legacy_draft_without_nonce_still_uses_id_only_command():
+    draft = make_draft()  # no nonce, no expiry
+    assert draft.approval_command() == f"APPROVE {draft.draft_id}"
+    assert evaluate_reply(draft.approval_command(), draft)[0] is ApprovalOutcome.APPROVED
+
