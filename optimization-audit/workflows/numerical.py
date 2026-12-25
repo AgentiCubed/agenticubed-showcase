@@ -7,27 +7,42 @@ here, deterministically, with its inputs, units, formula, unrounded
 result, display result, source references, comparison assumptions and
 validation status attached.
 
-Principles (from the A³ review assignment, section 06):
+Numerical standard (VP acceptance framework section 03, "Calculation"):
 
-* Explicit metric definitions with direction semantics; a negative-valued
-  metric's sign is never confused with improvement direction.
-* Relative change uses an absolute-value denominator, so negative losses
-  are handled correctly.
-* Duration speedup distinguishes the baseline/candidate ratio from the
-  percentage of elapsed time saved; both are reported, never equated.
-* Comparability is never inferred from metric names. A comparison requires
-  the same unit family and the same hardware, and records the seed and
-  repetition policies as explicit assumptions. Mismatches return
-  INCOMPARABLE, not a number.
+* Source values are decimal strings kept as ``Decimal`` end to end. The
+  engine never converts through binary floating point, so published
+  digits are the artifact's digits. Arithmetic runs at 50 significant
+  digits (above the required 34) and display rounds half-even to 3
+  decimal places; comparisons use the unrounded values.
+* Change is ``candidate - baseline``. Relative change is
+  ``100*(candidate - baseline)/baseline`` for positive baselines only;
+  it is suppressed near zero and across signs (including negative
+  losses, whose differences stay in native units).
+* Elapsed-time speedup is ``baseline/candidate``; time saved is
+  ``100*(1 - candidate/baseline)`` for durations and ``100*(1 -
+  baseline/candidate)`` for rates. Ratios and percentages are reported
+  separately and never equated. A fit-only run gets no ratio at all.
+* Comparability is never inferred from metric names. A comparison
+  requires the same unit family and the same hardware, and records the
+  seed and repetition policies as explicit assumptions. Mismatches
+  return INCOMPARABLE, not a number.
 * Missing values return INSUFFICIENT_EVIDENCE. Nonfinite values return
   INVALID. Neither is ever silently coerced into a finding.
+* Findings additionally carry a reference-standard status
+  (SUPPORTED / CONTRADICTED / INCONCLUSIVE / INSUFFICIENT_EVIDENCE /
+  INVALID_COMPARISON / INVALID_INPUT); PARTIALLY_SUPPORTED exists only
+  as a rollup across findings, never on one.
 """
 
 from __future__ import annotations
 
-import math
 from dataclasses import asdict, dataclass, field
+from decimal import Decimal, InvalidOperation, ROUND_HALF_EVEN, getcontext
 from typing import Any, Mapping
+
+# >= 34 significant digits required for intermediate division; use 50.
+getcontext().prec = 50
+DISPLAY_PLACES = Decimal("0.001")
 
 # ---------------------------------------------------------------------------
 # Metric definitions
@@ -75,6 +90,9 @@ _UNIT_ALIASES: dict[str, str] = {
     "loss": UnitFamily.LOSS,
     "gib": UnitFamily.MEMORY_GIB,
     "mib": UnitFamily.MEMORY_GIB,
+    "%": UnitFamily.PERCENT,
+    "percent": UnitFamily.PERCENT,
+    "pp": UnitFamily.PERCENT,
     "n/a": UnitFamily.COUNT,
 }
 
@@ -86,10 +104,14 @@ def unit_family_for(unit: str) -> str | None:
 # Formulas, named so findings can cite them exactly.
 F_ABSOLUTE_DIFF = "absolute_difference = candidate - baseline"
 F_RELATIVE_CHANGE_PCT = (
-    "relative_change_pct = 100 * (candidate - baseline) / abs(baseline)"
+    "relative_change_pct = 100 * (candidate - baseline) / baseline"
+    " (positive baselines only; suppressed near zero or across signs)"
 )
 F_SPEEDUP_RATIO = "speedup_ratio = baseline / candidate (durations)"
-F_TIME_SAVED_PCT = "time_saved_pct = 100 * (1 - candidate / baseline)"
+F_TIME_SAVED_PCT = "time_saved_pct = 100 * (1 - candidate / baseline) (durations)"
+F_RATE_RATIO = "throughput_ratio = candidate / baseline (rates)"
+F_RATE_TIME_SAVED_PCT = "time_saved_pct = 100 * (1 - baseline / candidate) (rates)"
+F_PP_CHANGE = "percentage_point_change = candidate - baseline (percentages)"
 F_DELTA = "delta = candidate - baseline"
 
 
@@ -100,9 +122,65 @@ class Status:
     INVALID = "INVALID"
 
 
+class ReferenceStatus:
+    """VP reference-standard vocabulary for an individual finding."""
+
+    SUPPORTED = "SUPPORTED"
+    CONTRADICTED = "CONTRADICTED"
+    INCONCLUSIVE = "INCONCLUSIVE"
+    INSUFFICIENT_EVIDENCE = "INSUFFICIENT_EVIDENCE"
+    INVALID_COMPARISON = "INVALID_COMPARISON"
+    INVALID_INPUT = "INVALID_INPUT"
+    OUT_OF_SCOPE = "OUT_OF_SCOPE"
+    NO_CLAIM = "NO_CLAIM"
+    PARTIALLY_SUPPORTED = "PARTIALLY_SUPPORTED"  # rollup only, never per finding
+
+
+_REFERENCE_MAP = {
+    Status.INCOMPARABLE: ReferenceStatus.INVALID_COMPARISON,
+    Status.INVALID: ReferenceStatus.INVALID_INPUT,
+    Status.INSUFFICIENT_EVIDENCE: ReferenceStatus.INSUFFICIENT_EVIDENCE,
+}
+
+
 # ---------------------------------------------------------------------------
 # Ingestion
 # ---------------------------------------------------------------------------
+
+
+def _to_decimal(raw: Any, name: str) -> Decimal:
+    """Exact decimal from the artifact's own digits.
+
+    int/float/decimal-string are accepted; anything else, or a
+    nonfinite value, is rejected. Floats pass through their shortest
+    round-trip string so the ledger holds the digits that were printed,
+    never a binary expansion.
+    """
+    if isinstance(raw, bool):
+        raise ValueError(f"value for {name!r} must be a number, got bool")
+    try:
+        if isinstance(raw, Decimal):
+            dec = raw
+        elif isinstance(raw, int):
+            dec = Decimal(raw)
+        elif isinstance(raw, float):
+            if raw != raw or raw in (float("inf"), float("-inf")):
+                raise ValueError(f"value for {name!r} is not finite")
+            dec = Decimal(repr(raw))
+        elif isinstance(raw, str):
+            dec = Decimal(raw.strip())
+        else:
+            raise ValueError(
+                f"value for {name!r} must be a finite number or decimal"
+                f" string, got {type(raw).__name__}"
+            )
+    except (InvalidOperation, ValueError) as exc:
+        if isinstance(exc, ValueError) and "must be" in str(exc) or "not finite" in str(exc):
+            raise
+        raise ValueError(f"value for {name!r} is not a valid decimal: {raw!r}") from exc
+    if not dec.is_finite():
+        raise ValueError(f"value for {name!r} is not finite")
+    return dec
 
 
 @dataclass(frozen=True)
@@ -111,11 +189,11 @@ class Measurement:
 
     Required keys: name, value, unit, role ('baseline' or 'candidate'),
     source (artifact path or identifier), field (location inside the
-    artifact). Optional: hardware, seed, repeats, run_label.
+    artifact). Optional: hardware, seed, repeats, run_label, fit_only.
     """
 
     name: str
-    value: float
+    value: Decimal
     unit: str
     role: str
     source: str
@@ -125,6 +203,7 @@ class Measurement:
     repeats: str = ""
     run_label: str = ""
     unit_family: str = ""
+    fit_only: bool = False
 
     @staticmethod
     def from_record(record: Mapping[str, Any]) -> "Measurement":
@@ -135,21 +214,12 @@ class Measurement:
         ]
         if missing:
             raise ValueError(f"measurement missing required keys: {missing}")
-        raw_value = record["value"]
-        if isinstance(raw_value, bool) or not isinstance(raw_value, (int, float)):
-            raise ValueError(
-                f"value for {record.get('name')!r} must be a finite number,"
-                f" got {type(raw_value).__name__}"
-            )
-        value = float(raw_value)
-        if not math.isfinite(value):
-            raise ValueError(f"value for {record.get('name')!r} is not finite")
         role = str(record["role"]).strip().lower()
         if role not in ("baseline", "candidate"):
             raise ValueError(f"role must be 'baseline' or 'candidate', got {role!r}")
         return Measurement(
             name=str(record["name"]),
-            value=value,
+            value=_to_decimal(record["value"], str(record["name"])),
             unit=str(record["unit"]),
             role=role,
             source=str(record["source"]),
@@ -159,6 +229,7 @@ class Measurement:
             repeats=str(record.get("repeats", "") or ""),
             run_label=str(record.get("run_label", "") or ""),
             unit_family=str(record.get("unit_family", "") or ""),
+            fit_only=bool(record.get("fit_only", False)),
         )
 
 
@@ -169,8 +240,13 @@ def ingest_measurements(records: list[Mapping[str, Any]]) -> list[Measurement]:
     return [Measurement.from_record(r) for r in records]
 
 
-_DURATION_TO_SECONDS = {"ms": 0.001, "s": 1.0, "sec": 1.0, "seconds": 1.0}
-_MEMORY_TO_GIB = {"gib": 1.0, "mib": 1.0 / 1024.0}
+_DURATION_TO_SECONDS = {
+    "ms": Decimal("0.001"),
+    "s": Decimal(1),
+    "sec": Decimal(1),
+    "seconds": Decimal(1),
+}
+_MEMORY_TO_GIB = {"gib": Decimal(1), "mib": Decimal(1) / Decimal(1024)}
 
 
 def _resolved_family(measurement: Measurement) -> str | None:
@@ -191,7 +267,7 @@ def _resolved_family(measurement: Measurement) -> str | None:
 
 def _normalize_pair(
     baseline: Measurement, candidate: Measurement, family: str
-) -> tuple[float, float, str] | None:
+) -> tuple[Decimal, Decimal, str] | None:
     """Justified unit conversions only: s<->ms and GiB<->MiB.
 
     Returns normalized (baseline_value, candidate_value, unit_label) or
@@ -225,6 +301,22 @@ def _dimensionless(family: str, definition: MetricDefinition) -> bool:
     )
 
 
+def display(value: Decimal | int | float | None, places: Decimal = DISPLAY_PLACES) -> str:
+    """Half-even presentation rounding; comparisons use unrounded values."""
+    if value is None:
+        return "undefined"
+    dec = value if isinstance(value, Decimal) else _to_decimal(value, "display")
+    return str(dec.quantize(places, rounding=ROUND_HALF_EVEN))
+
+
+def _fmt_signed(value: Decimal, places: Decimal = DISPLAY_PLACES) -> str:
+    if value < 0:
+        return "-" + display(-value, places)
+    if value == 0:
+        return "0"
+    return "+" + display(value, places)
+
+
 # ---------------------------------------------------------------------------
 # Findings
 # ---------------------------------------------------------------------------
@@ -238,14 +330,29 @@ class Finding:
     candidate: dict[str, Any]
     assumptions: dict[str, Any]
     status: str
-    unrounded_result: float | None
+    unrounded_result: Decimal | None
     display_result: str
     direction: str = ""
     reason: str = ""
     extra: dict[str, Any] = field(default_factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
-        return asdict(self)
+        d = asdict(self)
+        if self.unrounded_result is not None:
+            d["unrounded_result"] = str(self.unrounded_result)
+        d["reference_status"] = self.reference_status()
+        return d
+
+    def reference_status(self) -> str:
+        if self.status == Status.VALID:
+            if "consistent" in self.extra:
+                return (
+                    ReferenceStatus.SUPPORTED
+                    if self.extra["consistent"]
+                    else ReferenceStatus.CONTRADICTED
+                )
+            return ReferenceStatus.INCONCLUSIVE
+        return _REFERENCE_MAP.get(self.status, ReferenceStatus.INCONCLUSIVE)
 
     def display(self, quantity: str) -> str:
         return f"{self.metric}: {quantity} ({self.status})"
@@ -254,7 +361,7 @@ class Finding:
 def _measurement_dict(m: Measurement) -> dict[str, Any]:
     return {
         "name": m.name,
-        "value": m.value,
+        "value": str(m.value),
         "unit": m.unit,
         "source": m.source,
         "field": m.field,
@@ -262,6 +369,7 @@ def _measurement_dict(m: Measurement) -> dict[str, Any]:
         "seed": m.seed,
         "repeats": m.repeats,
         "run_label": m.run_label,
+        "fit_only": m.fit_only,
     }
 
 
@@ -280,13 +388,28 @@ def _insufficient(metric: str, reason: str, **partial) -> Finding:
     )
 
 
-def _direction(delta: float, definition: MetricDefinition) -> str:
+def _direction(delta: Decimal, definition: MetricDefinition) -> str:
     if definition.direction == Direction.DIRECTION_FREE:
         return "direction_free"
-    if delta == 0.0:
+    if delta == 0:
         return "no change"
     better = delta > 0 if definition.direction == Direction.HIGHER_IS_BETTER else delta < 0
     return "improvement" if better else "regression"
+
+
+def _relative_change(b: Decimal, c: Decimal) -> tuple[Decimal | None, str]:
+    """100*(c-b)/b for positive baselines; suppressed otherwise.
+
+    Suppression covers zero baselines, negative baselines (signed
+    losses keep their differences in native units) and across-sign
+    pairs, where a percentage would not mean what it appears to mean.
+    """
+    if b <= 0 or c < 0:
+        return None, (
+            "relative change suppressed: baseline is not positive or the"
+            " values straddle zero; the difference is kept in native units"
+        )
+    return Decimal(100) * (c - b) / b, ""
 
 
 # ---------------------------------------------------------------------------
@@ -350,9 +473,8 @@ def compare_measurements(
 ) -> Finding:
     """One deterministic comparison with full provenance.
 
-    The absolute-value denominator keeps relative change correct for
-    negative losses. Duration metrics additionally distinguish the
-    speedup ratio from the percentage of time saved.
+    All arithmetic is exact decimal at 50 significant digits; display
+    rounds half-even to 3 places and comparisons use unrounded values.
     """
     problems, family = _comparability_problems(
         definition.name, baseline, candidate, definition
@@ -390,6 +512,7 @@ def compare_measurements(
         f" {candidate.repeats or 'unrecorded'}",
         "single_observation_per_arm": True,
     }
+    delta = c - b
 
     if family == UnitFamily.DURATION_SECONDS:
         if c == 0:
@@ -406,16 +529,15 @@ def compare_measurements(
                 reason="zero candidate duration",
             )
         ratio = b / c
-        saved_pct = 100.0 * (1.0 - c / b) if b != 0 else None
-        delta = c - b
+        saved_pct = Decimal(100) * (Decimal(1) - c / b) if b != 0 else None
         parts = [
-            f"speedup ratio {ratio:.6g}x ({F_SPEEDUP_RATIO})",
+            f"speedup ratio {display(ratio)}x ({F_SPEEDUP_RATIO})",
         ]
         if saved_pct is not None:
-            parts.append(f"time saved {saved_pct:.6g}% ({F_TIME_SAVED_PCT})")
+            parts.append(f"time saved {display(saved_pct)}% ({F_TIME_SAVED_PCT})")
         else:
             parts.append("time saved undefined: zero baseline duration")
-        parts.append(f"absolute difference {delta:+.6g} {unit_label}")
+        parts.append(f"absolute difference {_fmt_signed(delta)} {unit_label}")
         return Finding(
             metric=definition.name,
             formula=f"{F_SPEEDUP_RATIO}; {F_TIME_SAVED_PCT}; {F_ABSOLUTE_DIFF}",
@@ -430,15 +552,77 @@ def compare_measurements(
             " never interchangeable.",
             direction=_direction(delta, definition),
             extra={
-                "speedup_ratio": ratio,
-                "time_saved_pct": saved_pct,
-                "absolute_difference": delta,
+                "speedup_ratio": float(ratio),
+                "time_saved_pct": None if saved_pct is None else float(saved_pct),
+                "absolute_difference": float(delta),
+                "unrounded_exact": {
+                    "speedup_ratio": str(ratio),
+                    "time_saved_pct": None if saved_pct is None else str(saved_pct),
+                    "absolute_difference": str(delta),
+                },
             },
         )
 
-    # Generic metrics: absolute difference plus relative change with an
-    # absolute-value denominator (correct for negative losses).
-    delta = c - b
+    if family == UnitFamily.RATE_PER_SECOND:
+        # Throughput: ratio is candidate/baseline; the elapsed-time saved
+        # by doing the same work faster is 100*(1 - baseline/candidate).
+        if c == 0:
+            return Finding(
+                metric=definition.name,
+                formula=F_RATE_RATIO,
+                baseline=_measurement_dict(baseline),
+                candidate=_measurement_dict(candidate),
+                assumptions=assumptions,
+                status=Status.INVALID,
+                unrounded_result=None,
+                display_result="invalid: candidate rate is zero;"
+                " a time-saved percentage is undefined",
+                reason="zero candidate rate",
+            )
+        ratio = c / b if b != 0 else None
+        saved_pct = Decimal(100) * (Decimal(1) - b / c)
+        rel_pct, rel_note = _relative_change(b, c)
+        parts = []
+        if ratio is not None:
+            parts.append(f"throughput ratio {display(ratio)}x ({F_RATE_RATIO})")
+        else:
+            parts.append("throughput ratio undefined: zero baseline rate")
+        parts.append(f"time saved {display(saved_pct)}% ({F_RATE_TIME_SAVED_PCT})")
+        parts.append(f"absolute difference {_fmt_signed(delta)} {unit_label}")
+        if rel_pct is not None:
+            parts.append(f"relative change {_fmt_signed(rel_pct)}%")
+        else:
+            parts.append(rel_note)
+        return Finding(
+            metric=definition.name,
+            formula=f"{F_RATE_RATIO}; {F_RATE_TIME_SAVED_PCT}; {F_ABSOLUTE_DIFF};"
+            f" {F_RELATIVE_CHANGE_PCT}",
+            baseline=_measurement_dict(baseline),
+            candidate=_measurement_dict(candidate),
+            assumptions=assumptions,
+            status=Status.VALID,
+            unrounded_result=ratio,
+            display_result="; ".join(parts)
+            + ". For rates, time saved is 100*(1 - baseline/candidate),"
+            " which is never the same number as the throughput ratio.",
+            direction=_direction(delta, definition),
+            extra={
+                "throughput_ratio": None if ratio is None else float(ratio),
+                "time_saved_pct": float(saved_pct),
+                "relative_change_pct": None if rel_pct is None else float(rel_pct),
+                "absolute_difference": float(delta),
+                "unrounded_exact": {
+                    "throughput_ratio": None if ratio is None else str(ratio),
+                    "time_saved_pct": str(saved_pct),
+                    "relative_change_pct": None if rel_pct is None else str(rel_pct),
+                    "absolute_difference": str(delta),
+                },
+            },
+        )
+
+    # Generic metrics: absolute difference in native units, relative
+    # change only for positive baselines, percentage points for
+    # percent-family units.
     if b == 0:
         return Finding(
             metric=definition.name,
@@ -449,33 +633,56 @@ def compare_measurements(
             status=Status.VALID,
             unrounded_result=delta,
             display_result=(
-                f"absolute difference {delta:+.6g} {unit_label};"
+                f"absolute difference {_fmt_signed(delta)} {unit_label};"
                 " relative change undefined: baseline is exactly zero and"
                 " no percentage is defined"
             ),
             direction=_direction(delta, definition),
-            extra={"absolute_difference": delta, "relative_change_pct": None},
+            extra={
+                "absolute_difference": float(delta),
+                "relative_change_pct": None,
+                "unrounded_exact": {
+                    "absolute_difference": str(delta),
+                    "relative_change_pct": None,
+                },
+            },
         )
-    rel_pct = 100.0 * (c - b) / abs(b)
+    rel_pct, rel_note = _relative_change(b, c)
+    extra: dict[str, Any] = {
+        "absolute_difference": float(delta),
+        "relative_change_pct": None if rel_pct is None else float(rel_pct),
+        "unrounded_exact": {
+            "absolute_difference": str(delta),
+            "relative_change_pct": None if rel_pct is None else str(rel_pct),
+        },
+    }
+    parts = [f"absolute difference {_fmt_signed(delta)} {unit_label}"]
+    if rel_pct is not None:
+        parts.append(
+            f"relative change {_fmt_signed(rel_pct)}% ({F_RELATIVE_CHANGE_PCT},"
+            f" baseline = {display(b)})"
+        )
+    else:
+        parts.append(rel_note)
+    if family == UnitFamily.PERCENT:
+        pp = delta
+        extra["percentage_point_change"] = float(pp)
+        extra["unrounded_exact"]["percentage_point_change"] = str(pp)
+        parts.append(
+            f"percentage-point change {_fmt_signed(pp)} pp ({F_PP_CHANGE})"
+        )
     return Finding(
         metric=definition.name,
-        formula=f"{F_ABSOLUTE_DIFF}; {F_RELATIVE_CHANGE_PCT}",
+        formula=f"{F_ABSOLUTE_DIFF}; {F_RELATIVE_CHANGE_PCT}"
+        + (f"; {F_PP_CHANGE}" if family == UnitFamily.PERCENT else ""),
         baseline=_measurement_dict(baseline),
         candidate=_measurement_dict(candidate),
         assumptions=assumptions,
         status=Status.VALID,
         unrounded_result=delta,
-        display_result=(
-            f"absolute difference {delta:+.6g} {unit_label};"
-            f" relative change {rel_pct:+.6g}% (denominator is |baseline|"
-            f" = {abs(b):.6g})"
-        ),
+        display_result="; ".join(parts),
         direction=_direction(delta, definition),
-        extra={
-            "absolute_difference": delta,
-            "relative_change_pct": rel_pct,
-            "denominator": abs(b),
-        },
+        extra=extra,
     )
 
 
@@ -486,7 +693,9 @@ def verify_measurement_pair(
     """Ingest records, locate one baseline and one candidate, compare them.
 
     Missing roles, duplicates, or structural problems produce explicit
-    results rather than guesses.
+    results rather than guesses. A candidate marked fit_only with no
+    baseline is a feasibility observation only: no ratio is computed
+    for a failed fit.
     """
     try:
         measurements = ingest_measurements(records)
@@ -496,10 +705,25 @@ def verify_measurement_pair(
     baselines = [m for m in measurements if m.role == "baseline"]
     candidates = [m for m in measurements if m.role == "candidate"]
     if len(baselines) != 1 or len(candidates) != 1:
+        if not baselines and candidates and all(m.fit_only for m in candidates):
+            return _insufficient(
+                definition.name,
+                "fit-only run: the candidate fit succeeded/failed without a"
+                " baseline comparison; this is a feasibility change only and"
+                " no ratio is computed for a failed fit",
+                fit_only=True,
+            )
         return _insufficient(
             definition.name,
             f"expected exactly one baseline and one candidate, got"
             f" {len(baselines)} and {len(candidates)}",
+        )
+    if candidates[0].fit_only:
+        return _insufficient(
+            definition.name,
+            "fit-only run: the candidate measurement is marked fit-only, so"
+            " no ratio is computed for a failed fit; feasibility change only",
+            fit_only=True,
         )
     return compare_measurements(baselines[0], candidates[0], definition)
 
@@ -510,14 +734,15 @@ def check_claimed_value(claim: Mapping[str, Any], finding: Finding) -> Finding:
     The claim supplies: metric, value, and kind ('speedup_ratio',
     'relative_change_pct', 'absolute_difference', ...). Matching kind and
     metric within a stated tolerance marks the claim consistent with the
-    artifact evidence; anything else is explicit.
+    artifact evidence; anything else is explicit. The claim's value is
+    read as a decimal string, so claimed digits are never altered by a
+    binary float conversion.
     """
-    claimed = claim.get("value")
-    kind = str(claim.get("kind", ""))
-    metric = str(claim.get("metric", ""))
-    if not isinstance(claimed, (int, float)) or isinstance(claimed, bool):
+    try:
+        claimed = _to_decimal(claim.get("value"), "claim")
+    except ValueError:
         return Finding(
-            metric=metric,
+            metric=str(claim.get("metric", "")),
             formula="claim_check",
             baseline={},
             candidate={},
@@ -528,6 +753,8 @@ def check_claimed_value(claim: Mapping[str, Any], finding: Finding) -> Finding:
             reason="claim value missing or not numeric",
             extra={"claim": dict(claim)},
         )
+    kind = str(claim.get("kind", ""))
+    metric = str(claim.get("metric", ""))
     if finding.status != Status.VALID or metric != finding.metric:
         return Finding(
             metric=metric,
@@ -561,8 +788,10 @@ def check_claimed_value(claim: Mapping[str, Any], finding: Finding) -> Finding:
             reason="claim kind not computed",
             extra={"claim": dict(claim)},
         )
-    tolerance = claim.get("tolerance", 1e-6)
-    consistent = abs(float(claimed) - float(computed)) <= float(tolerance)
+    tolerance = _to_decimal(
+        claim.get("tolerance", "0.000001"), "tolerance"
+    )
+    consistent = abs(claimed - Decimal(computed)) <= tolerance
     return Finding(
         metric=metric,
         formula="claim_check",
@@ -570,14 +799,43 @@ def check_claimed_value(claim: Mapping[str, Any], finding: Finding) -> Finding:
         candidate=finding.candidate,
         assumptions=finding.assumptions,
         status=Status.VALID,
-        unrounded_result=float(computed),
+        unrounded_result=Decimal(computed),
         display_result=(
-            f"claim {float(claimed):.6g} vs computed {float(computed):.6g}"
+            f"claim {display(claimed)} vs computed {display(Decimal(computed))}"
             f" ({kind}): {'consistent' if consistent else 'INCONSISTENT'}"
         ),
         reason="" if consistent else "claimed value differs from computed value",
-        extra={"claim": dict(claim), "consistent": consistent, "kind": kind},
+        extra={
+            "claim": dict(claim),
+            "consistent": consistent,
+            "kind": kind,
+            "unrounded_exact": {
+                "claimed": str(claimed),
+                "computed": str(Decimal(computed)),
+            },
+        },
     )
+
+
+def rollup_reference_status(findings: list[Finding]) -> str:
+    """Rollup across findings. PARTIALLY_SUPPORTED exists only here."""
+    statuses = [f.reference_status() for f in findings]
+    if not statuses:
+        return ReferenceStatus.NO_CLAIM
+    if all(s == ReferenceStatus.SUPPORTED for s in statuses):
+        return ReferenceStatus.SUPPORTED
+    if ReferenceStatus.CONTRADICTED in statuses:
+        if ReferenceStatus.SUPPORTED in statuses:
+            return ReferenceStatus.PARTIALLY_SUPPORTED
+        return ReferenceStatus.CONTRADICTED
+    if ReferenceStatus.SUPPORTED in statuses:
+        return ReferenceStatus.PARTIALLY_SUPPORTED
+    if all(
+        s in (ReferenceStatus.INSUFFICIENT_EVIDENCE, ReferenceStatus.INCONCLUSIVE)
+        for s in statuses
+    ):
+        return ReferenceStatus.INSUFFICIENT_EVIDENCE
+    return ReferenceStatus.INCONCLUSIVE
 
 
 def findings_to_json(findings: list[Finding]) -> str:
