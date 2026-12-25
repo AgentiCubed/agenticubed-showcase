@@ -35,6 +35,17 @@ from .approval import (
     destination_from_input,
     evaluate_reply,
 )
+from .numerical import (
+    Direction,
+    Finding,
+    MetricDefinition,
+    Status,
+    UnitFamily,
+    check_claimed_value,
+    findings_to_json,
+    unit_family_for,
+    verify_measurement_pair,
+)
 
 MAX_ARTIFACT_CHARS = 120_000
 MAX_DIFF_CHARS = 80_000
@@ -52,11 +63,12 @@ Produce a Markdown audit report with exactly these sections:
    policy, kit integrity. Note the one-repeat rule and what it prevents.
 2. Claim verification - check each explicit claim in the PR description
    against the diff and artifacts. Name claims the evidence does not support.
-3. Numerical audit - recompute every rate, ratio and percentage change you
-   report as 100 x (optimized - baseline) / |baseline|, and note why the
-   absolute-value denominator matters for negative losses. Report first loss,
-   first and median gradient norms, and peak memory where the artifacts
-   supply them.
+3. Numerical audit - list the measurements the artifacts supply
+   (throughput, durations, losses, gradient norms, peak memory) and state
+   the comparisons; the deterministic engine recomputes every number and
+   its results are appended to the report verbatim. Do not present a
+   calculated rate, ratio or percentage unless the underlying two
+   measurements appear in your extraction block below.
 4. Mechanism and risks - what the diff actually changes; memory trade-offs;
    reversibility (per-feature switches, hardware checks, fallbacks); whether
    the branch actually taken is recorded.
@@ -71,7 +83,34 @@ Hard rules:
 - Ratios with different units or baselines cannot be compared; say so when
   you see it attempted.
 - Keep the report under 900 words.
+
+After the report, emit one JSON code block with the measurements and
+claims you extracted, exactly:
+
+```json
+{
+  "measurements": [
+    {"name": "...", "value": 0, "unit": "samples/s", "role": "baseline",
+     "source": "artifacts/result.json", "field": "metrics.throughput",
+     "hardware": "...", "seed": "42", "repeats": "1", "run_label": "...",
+     "unit_family": ""}
+  ],
+  "claims": [
+    {"metric": "samples_per_second", "kind": "relative_change_pct",
+     "value": 0, "tolerance": 1e-06}
+  ]
+}
+```
+
+"role" is "baseline" or "candidate". "source" and "field" are required
+and must identify where the value came from. "unit_family" is only for
+units the engine does not know; leave it empty otherwise. "kind" is one
+of: speedup_ratio, time_saved_pct, relative_change_pct,
+absolute_difference. All published numbers are recomputed by the
+deterministic engine from these records; the engine's findings are
+binding.
 """
+
 
 
 class AuditRequest(pydantic.BaseModel):
@@ -212,7 +251,167 @@ async def run_audit(evidence: dict[str, Any]) -> str:
     report = (response.choices[0].message.content or "").strip()
     if not report:
         raise workflows.WorkflowError("The auditor returned an empty report")
-    return report
+    report_text, extraction = _split_extraction(report)
+    return report_text, extraction
+
+
+def _split_extraction(report: str) -> tuple[str, dict[str, Any]]:
+    """Separate the Markdown report from the trailing JSON extraction block.
+
+    A missing or malformed block is visible, not silent: the extraction
+    becomes empty and the numerical section reports that no measurement
+    was machine-verifiable.
+    """
+    marker = "```json"
+    idx = report.rfind(marker)
+    if idx == -1:
+        return report, {"measurements": [], "claims": []}
+    report_text = report[:idx].strip()
+    tail = report[idx + len(marker):]
+    end = tail.rfind("```")
+    block = tail[:end] if end != -1 else tail
+    try:
+        parsed = json.loads(block)
+    except (ValueError, TypeError):
+        return report_text, {"measurements": [], "claims": [],
+                            "parse_error": "malformed JSON block"}
+    if not isinstance(parsed, dict):
+        return report_text, {"measurements": [], "claims": [],
+                             "parse_error": "extraction is not an object"}
+    return report_text, {
+        "measurements": parsed.get("measurements") or [],
+        "claims": parsed.get("claims") or [],
+    }
+
+
+METRIC_DEFINITIONS: list[MetricDefinition] = [
+    MetricDefinition("samples_per_second", UnitFamily.RATE_PER_SECOND,
+                     Direction.HIGHER_IS_BETTER),
+    MetricDefinition("tokens_per_second", UnitFamily.RATE_PER_SECOND,
+                     Direction.HIGHER_IS_BETTER),
+    MetricDefinition("step_time", UnitFamily.DURATION_SECONDS,
+                     Direction.LOWER_IS_BETTER),
+    MetricDefinition("cold_start_time", UnitFamily.DURATION_SECONDS,
+                     Direction.LOWER_IS_BETTER),
+    MetricDefinition("loss", UnitFamily.LOSS, Direction.LOWER_IS_BETTER),
+    MetricDefinition("first_loss", UnitFamily.LOSS, Direction.LOWER_IS_BETTER),
+    MetricDefinition("peak_memory", UnitFamily.MEMORY_GIB,
+                     Direction.LOWER_IS_BETTER),
+    MetricDefinition("gradient_norm", UnitFamily.GRADIENT_NORM,
+                     Direction.DIRECTION_FREE),
+]
+
+_FAMILY_DEFAULTS: dict[str, tuple[str, str]] = {
+    UnitFamily.RATE_PER_SECOND: ("rate_per_second", Direction.HIGHER_IS_BETTER),
+    UnitFamily.DURATION_SECONDS: ("step_time", Direction.LOWER_IS_BETTER),
+    UnitFamily.LOSS: ("loss", Direction.LOWER_IS_BETTER),
+    UnitFamily.MEMORY_GIB: ("peak_memory", Direction.LOWER_IS_BETTER),
+    UnitFamily.GRADIENT_NORM: ("gradient_norm", Direction.DIRECTION_FREE),
+}
+
+
+def _definition_for(records: list[dict[str, Any]]) -> MetricDefinition | None:
+    """Pick the definition for a group of same-named records.
+
+    Explicit name match first. Otherwise the unit family picks a default
+    definition; the definition's name is a label and comparability never
+    depends on metric names matching.
+    """
+    name = str(records[0].get("name", "")).strip()
+    for definition in METRIC_DEFINITIONS:
+        if definition.name == name:
+            return definition
+    family = unit_family_for(str(records[0].get("unit", "")))
+    if family in _FAMILY_DEFAULTS:
+        label, direction = _FAMILY_DEFAULTS[family]
+        return MetricDefinition(label, family, direction)
+    return None
+
+
+def _insufficient_extraction_finding(reason: str) -> Finding:
+    return Finding(
+        metric="extraction",
+        formula="",
+        baseline={},
+        candidate={},
+        assumptions={},
+        status=Status.INSUFFICIENT_EVIDENCE,
+        unrounded_result=None,
+        display_result=f"insufficient evidence: {reason}",
+        reason=reason,
+    )
+
+
+@workflows.activity(name="run-numerical-verification")
+async def run_numerical_verification(
+    extraction: dict[str, Any],
+) -> tuple[str, str]:
+    """Deterministic recomputation of every extracted measurement pair.
+
+    Returns (human-readable section, machine-readable JSON). Structural
+    problems in the extraction are reported, never smoothed over.
+    """
+    measurements: list[dict[str, Any]] = list(extraction.get("measurements") or [])
+    claims: list[dict[str, Any]] = list(extraction.get("claims") or [])
+    findings: list[Finding] = []
+
+    if extraction.get("parse_error"):
+        findings.append(
+            _insufficient_extraction_finding(str(extraction["parse_error"]))
+        )
+
+    by_name: dict[str, list[dict[str, Any]]] = {}
+    for record in measurements:
+        if not isinstance(record, dict):
+            findings.append(
+                _insufficient_extraction_finding(
+                    "measurement record is not an object"
+                )
+            )
+            continue
+        by_name.setdefault(str(record.get("name", "")), []).append(record)
+
+    pair_findings: list[Finding] = []
+    for name, records in sorted(by_name.items()):
+        definition = _definition_for(records)
+        if definition is None:
+            pair_findings.append(
+                _insufficient_extraction_finding(
+                    f"no metric definition for {name!r}: unknown unit or"
+                    " unit family; not compared by name"
+                )
+            )
+            continue
+        pair_findings.append(verify_measurement_pair(records, definition))
+    findings.extend(pair_findings)
+
+    by_metric = {f.metric: f for f in pair_findings if f.status == Status.VALID}
+    for claim in claims:
+        if not isinstance(claim, dict):
+            findings.append(
+                _insufficient_extraction_finding("claim is not an object")
+            )
+            continue
+        finding = by_metric.get(str(claim.get("metric", "")))
+        if finding is None:
+            finding = _insufficient_extraction_finding("no valid finding")
+        findings.append(check_claimed_value(claim, finding))
+
+    lines = ["### Deterministic numerical verification (engine-computed)", ""]
+    if not measurements and not claims:
+        lines.append(
+            "No measurements or claims were machine-extractable from the"
+            " evidence. No numerical finding in this report is verified."
+        )
+    for f in findings:
+        lines.append(f"- **{f.metric}**: {f.display_result}")
+    lines.append("")
+    lines.append(
+        "Every number above is recomputed by the deterministic engine from"
+        " the extracted records, with formulas, sources, units and"
+        " assumptions retained in the machine-readable block."
+    )
+    return "\n".join(lines), findings_to_json(findings)
 
 
 @workflows.activity(name="fetch-pr-head-sha")
@@ -285,12 +484,23 @@ class OptimizationAuditWorkflow(workflows.InteractiveWorkflow):
             request.pull_number,
             request.base_ref,
         )
-        report = await run_audit(evidence)
+        report, extraction = await run_audit(evidence)
+        numerical_section, numerical_json = await run_numerical_verification(
+            extraction
+        )
+        full_report = (
+            report
+            + "\n\n"
+            + numerical_section
+            + "\n\n<details><summary>Machine-readable findings (JSON)</summary>\n\n```json\n"
+            + numerical_json
+            + "\n```\n\n</details>"
+        )
         head_sha = await fetch_pr_head_sha(
             request.owner, request.repo, request.pull_number
         )
         draft = AuditDraft(
-            report_text=report,
+            report_text=full_report,
             destination=destination_from_input(
                 request.owner, request.repo, request.pull_number
             ),
