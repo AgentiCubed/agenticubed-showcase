@@ -1,0 +1,75 @@
+{
+  "as_of": "2026-12-25",
+  "status": "PRIVATE REVIEW ONLY",
+  "authority": "NONE",
+  "note": "Engineering claims register. Successor statements reference the VP register (08-Public-claims.json, prior register sha256 5f928c394e480cddbcd03fe5b07d7c7bd51e1c74a3fa30e59c412ab01bcc1be4). No publication authorized. Recheck on version or evidence change.",
+  "claims": [
+    {
+      "id": "E01",
+      "supersedes": "C16 (partially)",
+      "statement_under_review": "All numbers the optimization-audit workflow publishes are computed by a deterministic decimal-ledger engine, not by model instruction.",
+      "evidence_ref": "workflows/numerical.py; tests/test_numerical.py (77 suite); showcase PR #4",
+      "evidence_status": "VERIFIED",
+      "limitation": "Engine verification only. No audited workload, no independent challenge set, no human comparison. C16 as written (independently verified and reproducible audit calculations) remains WITHHOLD.",
+      "eligibility": "REVIEW_ONLY",
+      "publication_authorized": false
+    },
+    {
+      "id": "E02",
+      "supersedes": "C13 (partially)",
+      "statement_under_review": "The remediated workflow publishes only after an exact, nonce-bound, expiry-bound approval command, with race and duplicate refusal.",
+      "evidence_ref": "workflows/approval.py; tests/test_approval.py; showcase PR #3",
+      "evidence_status": "VERIFIED",
+      "limitation": "Code verification only; the deployed worker at b01ea79 predates the remediation. Historical C13 defect remains disclosed for the reviewed version.",
+      "eligibility": "REVIEW_ONLY",
+      "publication_authorized": false
+    },
+    {
+      "id": "E03",
+      "statement_under_review": "The numerical engine reproduces a frozen synthetic oracle digit-for-digit at half-even 3-place display.",
+      "evidence_ref": "tests/oracles/oracle_v1.csv; tests/test_oracle.py; showcase PR #5",
+      "evidence_status": "VERIFIED",
+      "limitation": "Synthetic oracle; regression control, not an independent challenge set.",
+      "eligibility": "REVIEW_ONLY",
+      "publication_authorized": false
+    },
+    {
+      "id": "E04",
+      "statement_under_review": "SCE records probe issuance before any response can exist, with fail-closed linkage and MATCH/MISMATCH/UNASSESSABLE assessment only.",
+      "evidence_ref": "src/probe_runtime/lifecycle.py; tests/test_lifecycle.py; SCE PR #1",
+      "evidence_status": "VERIFIED",
+      "limitation": "Synthetic fixtures only. No real-agent behavior, no measured pairing error (S1 unknown).",
+      "eligibility": "REVIEW_ONLY",
+      "publication_authorized": false
+    },
+    {
+      "id": "E05",
+      "statement_under_review": "SCE custody records the seven lifecycle events as distinct, hash-chained, replayable events with integrity verification.",
+      "evidence_ref": "src/probe_runtime/custody.py; tests/test_custody.py; SCE PR #2",
+      "evidence_status": "VERIFIED",
+      "limitation": "C10-scoped: chain consistency does not establish capture truth or completeness. No provider receipts yet (D4 unmet).",
+      "eligibility": "REVIEW_ONLY",
+      "publication_authorized": false
+    },
+    {
+      "id": "E06",
+      "statement_under_review": "SCE test suite grew from 129 to 829 at v1.0.0 (about 6.43x, +543%) and to 886 plus 1 xfailed after SCE-01/02, with zero regressions.",
+      "evidence_ref": "pytest runs recorded in PR descriptions; v1.0.0 release history",
+      "evidence_status": "VERIFIED",
+      "limitation": "Test count is not instrument quality. The earlier 8.4x wording is retracted and must not be reused.",
+      "eligibility": "REVIEW_ONLY",
+      "publication_authorized": false
+    },
+    {
+      "id": "E07",
+      "statement_under_review": "Both instruments' validation gates 3-7 are unbuilt and unmeasured; all thresholds in the register are PROPOSED loss budgets.",
+      "evidence_ref": "docs/sce-validation-plan.md; framework docs 04/05/06",
+      "evidence_status": "VERIFIED",
+      "limitation": "This is a statement of what is NOT established; it blocks all C05-C08, C16-C17, C24-C27 operational claims.",
+      "eligibility": "REVIEW_ONLY",
+      "publication_authorized": false
+    }
+  ],
+  "prohibited_claims_inherited": ["C09", "C10", "C11", "C18", "C19", "C20"],
+  "retracted_wording": ["8.4x test growth"]
+}

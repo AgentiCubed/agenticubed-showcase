@@ -1,0 +1,40 @@
+{
+  "as_of": "2026-12-25",
+  "status": "PRIVATE REVIEW ONLY",
+  "authority": "NONE",
+  "generated_by": "Senior Engineer 1 (Mistral session)",
+  "repos": {
+    "JamesTRichmond/agenticubed-showcase": {
+      "main_head": "1e7fcbf58ea26ca9135e2c1c80baa767cf2b2ec4",
+      "test_command": "cd optimization-audit && python3 -m pytest tests/ -q",
+      "result": "89 passed",
+      "merged_prs_this_assignment": [3, 4, 5, 6]
+    },
+    "AgentiCubed/small-cheap-experiments": {
+      "main_head": "a3fa24cccbcb5708c92904b587264512f4a09f47",
+      "test_command": "python3 -m pytest tests/ -q",
+      "result": "886 passed, 1 xfailed",
+      "v1_0_0_baseline": "0c75660ff7c5351fa796e5c5447608be84266f19 (829 passed, 1 xfailed)",
+      "merged_prs_this_assignment": [1, 2, 3]
+    }
+  },
+  "key_sources": {
+    "optimization-audit/workflows/numerical.py": "deterministic decimal ledger engine (AUDIT-01/01a)",
+    "optimization-audit/workflows/approval.py": "exact bound approval gate (AUDIT-02/02a)",
+    "optimization-audit/workflows/optimization_audit.py": "workflow wiring incl. nonce/expiry/evidence-digest/race rejection",
+    "optimization-audit/tests/oracles/oracle_v1.csv": "frozen synthetic public oracle (AUDIT-03)",
+    "A3-NNF-CORE-INTERFACE-PROPOSAL.md": "read-only NNF-Core interface proposal (A3-INTEGRATION-01)",
+    "small-cheap-experiments:src/probe_runtime/lifecycle.py": "probe-response provenance lifecycle (SCE-01)",
+    "small-cheap-experiments:src/probe_runtime/custody.py": "custody ledger with distinct lifecycle events (SCE-02)",
+    "small-cheap-experiments:docs/sce-validation-plan.md": "validation plan bound to framework docs 04/05/06 (SCE-03)"
+  },
+  "claims_register_reference": "08-Public-claims.json prior register sha256 5f928c394e480cddbcd03fe5b07d7c7bd51e1c74a3fa30e59c412ab01bcc1be4",
+  "limitations": [
+    "No instrument was run against a real workload in this assignment.",
+    "No study, enrollment or data collection was authorized or performed.",
+    "Gates 3-7 of both instruments are unbuilt; all thresholds are PROPOSED loss budgets.",
+    "Deployed worker optimization-audit-worker serves pre-remediation main @ b01ea79 [REPORTED].",
+    "Records are hash-chained, replayable audit records with integrity verification; chain consistency does not establish capture truth or completeness."
+  ],
+  "file_digests": "See SHA256SUMS in this directory"
+}
