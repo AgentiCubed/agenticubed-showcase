@@ -1,0 +1,12 @@
+case_id,definition_name,unit,hardware,hardware_candidate,seed,repeats,baseline,candidate,expected_status,expected_field,expected_display
+syn-001-speedup,step_time,s,NVIDIA B200,NVIDIA B200,42,1,3.55,0.634,VALID,speedup_ratio,5.599
+syn-002-time-saved,step_time,s,NVIDIA B200,NVIDIA B200,42,1,3.55,0.634,VALID,time_saved_pct,82.141
+syn-003-rate-ratio,samples_per_second,samples/s,NVIDIA B200,NVIDIA B200,42,1,16.147,23.653,VALID,throughput_ratio,1.465
+syn-004-rate-time-saved,samples_per_second,samples/s,NVIDIA B200,NVIDIA B200,42,1,16.147,23.653,VALID,time_saved_pct,31.734
+syn-005-loss-abs,loss,loss,NVIDIA B200,NVIDIA B200,42,1,-0.024,-0.0237,VALID,absolute_difference,0.000
+syn-006-pp-change,accuracy,%,NVIDIA B200,NVIDIA B200,42,1,72.4,92.4,VALID,percentage_point_change,20.000
+syn-007-rel-change,accuracy,%,NVIDIA B200,NVIDIA B200,42,1,72.4,92.4,VALID,relative_change_pct,27.624
+syn-008-mem-abs,peak_memory,GiB,NVIDIA B200,NVIDIA B200,42,1,68.7,40.4,VALID,absolute_difference,-28.300
+syn-009-zero-candidate,step_time,s,NVIDIA B200,NVIDIA B200,42,1,1.0,0.0,INVALID,,
+syn-010-hw-mismatch,samples_per_second,samples/s,NVIDIA B200,H200,42,1,1.0,2.0,INCOMPARABLE,,
+syn-011-negative-baseline-rel-suppressed,loss,loss,NVIDIA B200,NVIDIA B200,42,1,-1.0,-2.0,VALID,,
